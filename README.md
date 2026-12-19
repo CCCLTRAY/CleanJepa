@@ -76,9 +76,9 @@ Everything composes from the same orthogonal registries (`encoders`, `masking`, 
 | Track | Methods | Entrypoint & Presets |
 |---|---|---|
 | **Latent Dynamics** | [LeWM](https://arxiv.org/abs/2603.19312) · [LpWM](https://arxiv.org/abs/2608.22764) · VICReg WM · [DINO-WM](https://arxiv.org/abs/2411.04983) · [Frozen Eyes](https://arxiv.org/abs/2612.06637) · Token WM · [V-JEPA 2-AC](https://arxiv.org/abs/2506.09985) | `train_wm.py` (`wm_lewm`, `wm_lpwm`, `wm_dinowm`, `wm_frozen_eyes`) · `train_vjepa2_ac.py` |
-| **Hierarchical & Policy** | [H-JEPA](https://arxiv.org/abs/2610.06805) · [LeWAM](https://arxiv.org/abs/2610.12818) · [PlayWM](https://github.com/halcdev/playwm) · [INTACT](https://arxiv.org/abs/2607.26056) | `train_hjepa.py` (`hjepa_l2`) · `train_lewam.py` · `train_wm.py --preset playwm\|intact` |
+| **Hierarchical & Policy** | [SAGE](https://arxiv.org/abs/2607.17973) · [H-JEPA](https://arxiv.org/abs/2610.06805) · [LeWAM](https://arxiv.org/abs/2610.12818) · [PlayWM](https://github.com/halcdev/playwm) · [INTACT](https://arxiv.org/abs/2607.26056) | `train_sage.py` · `train_hjepa.py` (`hjepa_l2`) · `train_lewam.py` · `train_wm.py --preset playwm\|intact` |
 | **Disentanglement & Bridges** | [SADL](https://arxiv.org/abs/2611.21596) · [DSReg](https://arxiv.org/abs/2610.09457) · [SplitJEPA](https://arxiv.org/abs/2610.12349) | `train_wm.py` (`--sadl-weight`, `--dsreg`, `wm_splitjepa`) · `eval_latents.py` |
-| **Planners & Benchmarks** | CEM · MPPI · Gradient · Direct · LeWAM · PlayWM · Hierarchical (Toy, Grid9, `swm`) | `eval_plan.py` · `bench_speed.py` |
+| **Planners & Benchmarks** | CEM · SAGE (Grid9) · MPPI · Gradient · Direct · LeWAM · PlayWM · Hierarchical (Toy, Grid9, `swm`) | `eval_plan.py` · `bench_speed.py` |
 
 ## Use it as a library
 

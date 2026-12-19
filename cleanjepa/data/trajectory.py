@@ -5,16 +5,18 @@ Files come from `resolve_data` (`cleanjepa.data.hub`): a local path or a dataset
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Collection, Hashable, Iterable, Mapping
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-# Re-exported from here for older imports; one definition keeps CPU and GPU normalization identical.
 from cleanjepa.accel import IMAGENET_MEAN, IMAGENET_STD
+from cleanjepa.provenance import file_fingerprint
 
 
 def split_episodes(
@@ -90,6 +92,40 @@ def episode_groups(path: str, key: str | None = None) -> dict[int, int]:
         start = f[key][first]
     _, group = np.unique(start.reshape(len(first), -1), axis=0, return_inverse=True)
     return dict(zip(ep[first].tolist(), group.ravel().tolist(), strict=True))
+
+
+def held_out_episodes(ckpt: str, path: str) -> list[int]:
+    """The episodes of `path` that the run which wrote `ckpt` held out for validation.
+
+    Repeats that run's split of the same file: `split_episodes` over its episodes, with the
+    `episode_groups` of its `val_group_key`. Checkpoints written before that setting existed were
+    split without groups.
+    """
+    source = Path(ckpt)
+    if source.is_dir():
+        config_path = source / "config.json"
+        if not config_path.is_file():
+            raise SystemExit(f"--held-out: {ckpt} is not a cleanjepa/v2 bundle (missing config.json).")
+        bundle = json.loads(config_path.read_text(encoding="utf-8"))
+        cfg = bundle.get("config")
+        if not isinstance(cfg, dict):
+            raise SystemExit(f"--held-out: {ckpt}'s config.json has no world-model config.")
+        metadata = bundle.get("metadata")
+        trained_on = metadata.get("data_fingerprint") if isinstance(metadata, dict) else None
+    else:
+        if not source.is_file():
+            raise SystemExit(f"--held-out: {ckpt} is neither a checkpoint nor a v2 bundle directory.")
+        payload = torch.load(str(source), map_location="cpu", mmap=True)  # Only settings, not weights, are read.
+        cfg, trained_on = payload["args"], payload.get("data_fingerprint")
+    if trained_on is not None and trained_on != file_fingerprint(path):
+        raise SystemExit(f"--held-out: the checkpoint was trained on another file than {path}, so its split does not apply.")
+    if not cfg.get("val_fraction"):
+        raise SystemExit("--held-out: the checkpoint was trained with --val-fraction 0, so it held out no episodes.")
+    try:
+        groups = episode_groups(path, cfg.get("val_group_key") or None)
+    except ValueError as exc:
+        raise SystemExit(f"--held-out: {exc}") from exc
+    return split_episodes(list(groups), cfg["val_fraction"], cfg.get("val_split_seed", 0), groups)[1]
 
 
 class HDF5TrajectoryDataset(Dataset):

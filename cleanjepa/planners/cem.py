@@ -5,12 +5,16 @@ from __future__ import annotations
 import torch
 
 from cleanjepa.models.jepa import JEPAWorldModel
+from cleanjepa.models.sage import ActionPrior, SubgoalGenerator, sample_plans
 from cleanjepa.planners._common import check_amp, compile_rollout_fn, prepare_context, rollout_costs
 from cleanjepa.utils import eval_mode
 
 
 class CEMSolver:
-    """Zero-shot latent-space MPC planner using Cross-Entropy Method.
+    """Latent-space MPC with Gaussian or SAGE initialization (Cheng et al., arXiv:2607.17973).
+
+    SAGE uses its local target for both the trajectory prior and the rollout cost. After
+    the first fit it retains the elite mean as candidate zero in each refinement.
 
     Args:
         model: Trained JEPAWorldModel.
@@ -24,6 +28,8 @@ class CEMSolver:
         max_batch: Candidate rollouts evaluated at once (None: all B * S); bounds memory, same result.
         amp: Run encoder and rollout under bf16 autocast (`none` or `bf16`); costs and the elite
             updates stay FP32.
+        sage: Frozen subgoal generator and action prior, or None for ordinary CEM.
+        seed: Random stream for SAGE proposals and refinement.
         compile_rollout: Compile the batched rollout with `torch.compile(mode="reduce-overhead")`
             on CUDA, which captures CUDA graphs for fixed shapes. CPU and unsupported devices stay
             eager.
@@ -44,9 +50,18 @@ class CEMSolver:
         max_batch: int | None = None,
         amp: str = "none",
         compile_rollout: bool = False,
+        sage: tuple[SubgoalGenerator, ActionPrior] | None = None,
+        seed: int = 0,
     ):
         if not 1 <= topk <= num_samples:
             raise ValueError(f"topk={topk} must be in [1, num_samples={num_samples}]")
+        self.sage = sage
+        self.rng = None
+        if sage is not None:
+            if any(head.cfg.horizon != horizon for head in sage) or n_steps < 1:
+                raise ValueError("SAGE requires the trained horizon and at least one CEM round")
+            self.supports_warm_start = False
+            self.rng = torch.Generator(device=next(model.parameters()).device).manual_seed(seed)
         self.model = model
         self.horizon = horizon
         self.num_samples = num_samples
@@ -68,6 +83,7 @@ class CEMSolver:
         action_dim: int,
         past_actions: torch.Tensor | None = None,
         init_mean: torch.Tensor | None = None,
+        steps_to_goal: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Optimize an action sequence of shape (B, horizon, action_dim) to reach goal_pixels.
 
@@ -76,6 +92,7 @@ class CEMSolver:
             goal_pixels: (B, 1, C, H_img, W_img) target goal frame.
             action_dim: Dimensionality of each action step.
             past_actions: Optional (B, H - 1, action_dim) past transitions between history frames.
+            steps_to_goal: (B,) remaining goal offsets for SAGE.
             init_mean: Optional (B, h, action_dim) warm-start mean with h <= horizon. Missing
                 steps are zero-padded, as LeWM does with a non-Actionable model. The sampling std
                 is still initialized to `var_scale`; only the mean carries over.
@@ -90,12 +107,24 @@ class CEMSolver:
                 self.model, init_pixels, goal_pixels, action_dim, past_actions, 1, amp=self.amp
             )
 
-            mean = self._initial_mean(init_mean, B, action_dim, device)
-            std = torch.full((B, self.horizon, action_dim), self.var_scale, device=device)
+            if self.sage is not None:
+                if steps_to_goal is None or init_mean is not None:
+                    raise ValueError("SAGE needs remaining goal steps and does not use a warm start")
+                generator, prior = self.sage
+                local = generator(init_emb, goal_emb, steps_to_goal)
+                params = prior(init_emb, local, goal_emb, steps_to_goal)
+                candidates = sample_plans(*params, S, self.rng)
+                goal_emb = local
+            else:
+                mean = self._initial_mean(init_mean, B, action_dim, device)
+                std = torch.full((B, self.horizon, action_dim), self.var_scale, device=device)
 
-            for _ in range(self.n_steps):
-                noise = torch.randn(B, S, self.horizon, action_dim, device=device)
-                candidates = mean.unsqueeze(1) + std.unsqueeze(1) * noise  # (B, S, horizon, A)
+            for iteration in range(self.n_steps):
+                if iteration or self.sage is None:
+                    noise = torch.randn(B, S, self.horizon, action_dim, device=device, generator=self.rng)
+                    candidates = mean.unsqueeze(1) + std.unsqueeze(1) * noise
+                    if self.sage is not None:
+                        candidates[:, 0] = mean
                 if self.action_clip is not None:
                     candidates = candidates.clamp(-self.action_clip, self.action_clip)
                 costs = rollout_costs(

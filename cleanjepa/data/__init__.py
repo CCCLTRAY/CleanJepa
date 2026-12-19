@@ -13,6 +13,7 @@ from cleanjepa.data.pairs import HDF5PairDataset, PairEpochSampler
 from cleanjepa.data.trajectory import (
     HDF5TrajectoryDataset,
     episode_groups,
+    held_out_episodes,
     split_episodes,
 )
 from cleanjepa.data.video import (
@@ -53,6 +54,7 @@ __all__ = [
     "build_image_dataset",
     "build_video_dataset",
     "episode_groups",
+    "held_out_episodes",
     "frozen_cache_key",
     "gpu_color_jitter",
     "gpu_multiview_crop",

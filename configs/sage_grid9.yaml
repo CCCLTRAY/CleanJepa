@@ -1,0 +1,3 @@
+# Short options for the Grid9 random-walk protocol.
+model:
+  horizon: 4

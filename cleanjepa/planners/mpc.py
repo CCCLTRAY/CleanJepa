@@ -12,6 +12,7 @@ import time
 import torch
 
 from cleanjepa.accel import gpu_normalize_pixels, synchronize
+from cleanjepa.planners.cem import CEMSolver
 from cleanjepa.planners.hjepa import HierarchicalPlanner
 from cleanjepa.planners.lewam import LeWAMPlanner
 
@@ -129,12 +130,16 @@ class MPCPolicy:
                 extra["past_actions"] = self.past[need]
             if self.warm_start and self.next_init is not None:
                 extra["init_mean"] = self.next_init[need]
-            if isinstance(self.planner, LeWAMPlanner):
+            sage = isinstance(self.planner, CEMSolver) and self.planner.sage is not None
+            if sage or isinstance(self.planner, LeWAMPlanner):
                 moves = self.raw_steps[need] // self.action_block  # Model steps executed so far.
-                real = (moves + 1).clamp(max=H)  # Frames that are real observations.
-                extra["history_pad"] = torch.arange(H, device=self.device) < (H - real)[:, None]  # (n, H)
+                if not sage:
+                    real = (moves + 1).clamp(max=H)  # Frames that are real observations.
+                    extra["history_pad"] = torch.arange(H, device=self.device) < (H - real)[:, None]
                 if self.goal_steps is not None:
                     extra["steps_to_goal"] = (self.goal_steps - moves).clamp(min=1).float()
+                elif sage:
+                    raise ValueError("SAGE requires goal_steps")
             elif isinstance(self.planner, HierarchicalPlanner) and self.eval_budget is not None:
                 extra["steps_taken"] = int(self.raw_steps[need[0]].item())
                 extra["eval_budget"] = int(self.eval_budget)

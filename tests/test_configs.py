@@ -87,9 +87,9 @@ def test_config_json_and_yaml_round_trip(tmp_path: Path):
 
 
 def test_starter_yaml_presets_load_and_build():
-    # World-model presets (wm_*, hjepa_*) use dedicated world-model schemas and tests.
+    # World-model presets (wm_*, hjepa_*, sage_*) use dedicated world-model schemas and tests.
     preset_paths = sorted(
-        p for p in (REPO_ROOT / "configs").glob("*.yaml") if not p.name.startswith(("wm_", "hjepa_"))
+        p for p in (REPO_ROOT / "configs").glob("*.yaml") if not p.name.startswith(("wm_", "hjepa_", "sage_"))
     )
     assert len(preset_paths) >= 3
 

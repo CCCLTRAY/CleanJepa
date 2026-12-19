@@ -42,7 +42,8 @@ the baseline are equally good, from their outcomes on the same tasks (`paired_p`
 training seeds, which `summarize_results.py` reports.
 
 Planners: `cem` (`--topk` elites, the best tenth by default; LeWM's 30 on swm; `--warm-start`
-carries the unexecuted plan tail into the next initial mean), `mppi` (`--mppi-noise-std`, the
+carries the unexecuted plan tail into the next initial mean), `sage` (Grid9 only, use a
+`train_sage.py` checkpoint with its trained horizon), `mppi` (`--mppi-noise-std`, the
 fixed sampling std), `grad`
 (JEPAWorldModel only), `direct` (`train_wm.py --intact` checkpoints only: INTACT's search-free
 `DirectPlanner` takes the actor's mean action for the goal intent; the actor's previous action is
@@ -90,16 +91,17 @@ Examples:
 from __future__ import annotations
 
 import argparse
-import json
 from collections.abc import Collection
 from pathlib import Path
 
 import torch
 
 from cleanjepa import file_fingerprint, import_encoder_modules, pick_device
-from cleanjepa.data import episode_groups, resolve_data, split_episodes
+from cleanjepa.configs import from_dict
+from cleanjepa.data import held_out_episodes, resolve_data
 from cleanjepa.hub import load_world_model_for_eval
 from cleanjepa.models import HJEPAWorldModel, LeWAM
+from cleanjepa.models.sage import ActionPrior, SageConfig, SubgoalGenerator
 from cleanjepa.planners import (
     CEMSolver,
     HierarchicalPlanner,
@@ -155,7 +157,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--encoder-module", action="append", default=[], metavar="MODULE",
         help="Import MODULE before building the model, for an encoder it registers with register_encoder (repeatable).",
     )  # fmt: skip
-    p.add_argument("--planner", choices=["cem", "mppi", "grad", "direct", "lewam", "playwm", "hjepa"], default="cem")
+    p.add_argument("--planner", choices=["cem", "sage", "mppi", "grad", "direct", "lewam", "playwm", "hjepa"], default="cem")
     p.add_argument("--num-eval", type=int, default=None, help="Number of tasks (toy: 100, otherwise 50).")
     p.add_argument("--horizon", type=int, default=None, help="Planned model steps (toy: --reach-steps, Grid9: 8, swm: 5).")
     p.add_argument("--budget", type=int, default=None, help="Executed steps per task (toy: 2 * --reach-steps, Grid9: 25, swm: 50).")
@@ -236,6 +238,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             args.budget = 16
         if args.planner == "cem":
             args.warm_start = True
+    if args.planner == "sage":
+        if kind != "grid9" or not args.ckpt or not Path(args.ckpt).is_file() or args.far:
+            p.error("SAGE needs a train_sage.py --ckpt and a standard Grid9 environment")
+        if args.var_scale != 1.0:
+            p.error("--var-scale does not apply to SAGE's learned proposals")
     if args.warm_start and args.planner != "cem":
         p.error("--warm-start is implemented for --planner cem only")
     if args.max_batch is not None and args.max_batch < 1:
@@ -274,40 +281,6 @@ def make_world(args: argparse.Namespace) -> PlanningWorld:
         raise SystemExit(str(exc)) from exc
     world.data = {"path": args.data, "fingerprint": file_fingerprint(path), "source": source}
     return world
-
-
-def held_out_episodes(ckpt: str, path: str) -> list[int]:
-    """The episodes of `path` that the run which wrote `ckpt` held out for validation.
-
-    Repeats that run's split of the same file: `split_episodes` over its episodes, with the
-    `episode_groups` of its `val_group_key`. Checkpoints written before that setting existed were
-    split without groups.
-    """
-    source = Path(ckpt)
-    if source.is_dir():
-        config_path = source / "config.json"
-        if not config_path.is_file():
-            raise SystemExit(f"--held-out: {ckpt} is not a cleanjepa/v2 bundle (missing config.json).")
-        bundle = json.loads(config_path.read_text(encoding="utf-8"))
-        cfg = bundle.get("config")
-        if not isinstance(cfg, dict):
-            raise SystemExit(f"--held-out: {ckpt}'s config.json has no world-model config.")
-        metadata = bundle.get("metadata")
-        trained_on = metadata.get("data_fingerprint") if isinstance(metadata, dict) else None
-    else:
-        if not source.is_file():
-            raise SystemExit(f"--held-out: {ckpt} is neither a checkpoint nor a v2 bundle directory.")
-        payload = torch.load(str(source), map_location="cpu", mmap=True)  # Only settings, not weights, are read.
-        cfg, trained_on = payload["args"], payload.get("data_fingerprint")
-    if trained_on is not None and trained_on != file_fingerprint(path):
-        raise SystemExit(f"--held-out: the checkpoint was trained on another file than {path}, so its split does not apply.")
-    if not cfg.get("val_fraction"):
-        raise SystemExit("--held-out: the checkpoint was trained with --val-fraction 0, so it held out no episodes.")
-    try:
-        groups = episode_groups(path, cfg.get("val_group_key") or None)
-    except ValueError as exc:
-        raise SystemExit(f"--held-out: {exc}") from exc
-    return split_episodes(list(groups), cfg["val_fraction"], cfg.get("val_split_seed", 0), groups)[1]
 
 
 def load_recording(
@@ -423,6 +396,24 @@ def make_planner(
             compile_rollout=compile_rollout,
             seed=args.seed,
         )
+    if args.planner == "sage":
+        payload = torch.load(args.ckpt, map_location="cpu", weights_only=True, mmap=True)
+        if "sage_config" not in payload:
+            raise SystemExit("--planner sage needs a train_sage.py checkpoint")
+        settings = payload["sage_config"]
+        spec = from_dict(SageConfig, settings["model"])
+        spec.validate()
+        if args.horizon != spec.horizon or not 1 <= args.walk <= spec.max_offset:
+            raise SystemExit(f"SAGE requires --horizon {spec.horizon} and --walk in [1, {spec.max_offset}]")
+        if payload["epoch"] <= settings["generator_epochs"]:
+            raise SystemExit("SAGE requires a checkpoint with a trained action prior")
+        gen = SubgoalGenerator(model.embed_dim, spec)
+        prior = ActionPrior(model.embed_dim, model.action_dim, spec)
+        gen.load_state_dict(payload["generator"])
+        prior.load_state_dict(payload["prior"])
+        return CEMSolver(model, args.horizon, args.num_samples, args.topk, args.n_steps,
+                         min_std=1e-6, max_batch=args.max_batch, amp=args.amp,
+                         sage=(gen.to(device).eval(), prior.to(device).eval()), seed=args.seed)
     if args.planner == "cem":
         return CEMSolver(model, horizon=args.horizon, num_samples=args.num_samples, topk=args.topk,
                          n_steps=args.n_steps, var_scale=args.var_scale, max_batch=args.max_batch, amp=args.amp,
@@ -472,6 +463,10 @@ def main(argv: list[str] | None = None) -> None:
         config["device"] = device.type  # plan_ms depends on it.
     print(f"[CleanJepa Eval] env={args.env} tasks={world.num_tasks} planner={config['planner']} seed={args.seed}")
 
+    if args.planner == "sage":
+        config["sage_checkpoint"] = file_fingerprint(args.ckpt)
+        if args.dry_run:
+            make_planner(args, model, cfg, device)
     if args.dry_run:
         result = make_result(f"{world.kind}_preflight", {}, config, world.data, device=device)
         result.update(status="preflight_only", has_action_stats=action_stats is not None)
